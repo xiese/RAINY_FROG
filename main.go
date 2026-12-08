@@ -574,7 +574,7 @@ func createWindow(w, h int) {
 	gW, gH = w, h
 	groundY = float64(gH) - 30
 	r, _, _ := procGetModuleHandleW.Call(0)
-	hInstance = syscall.Handle(r)
+	hInstance = syscall.Handle(h32(r))
 	wc := WNDCLASSEXW{
 		CbSize:         uint32(unsafe.Sizeof(WNDCLASSEXW{})),
 		Style:          3, // CS_HREDRAW|CS_VREDRAW
@@ -591,14 +591,10 @@ func createWindow(w, h int) {
 		uintptr(WS_POPUP),
 		0, 0, uintptr(w), uintptr(h),
 		0, 0, uintptr(hInstance), 0)
+	gHwnd = h32(gHwnd)
 	if gHwnd == 0 {
 		rc, _, _ := procGetLastError.Call()
 		logf("CreateWindow FAIL err=%d hInst=%x", rc, uintptr(hInstance))
-	}
-	rreg, _, _ := procRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc)))
-	if rreg == 0 {
-		rc, _, _ := procGetLastError.Call()
-		logf("RegisterClass result=%x err=%d", rreg, rc)
 	}
 	procShowWindow.Call(gHwnd, 4) // SW_SHOWNOACTIVATE（原版误传 7=最小化）
 	rebuildBackbuffer()
@@ -625,8 +621,8 @@ func setupTray() {
 	nid.UID = 1
 	nid.UFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP
 	nid.UCallbackMessage = WM_TRAYICON
-	hIcon, _, _ := procLoadImageW.Call(0, 0, 1, 0, 0, 0x10|0x20) // IDI_APPLICATION? 0=resource. LR_SHARED
-	nid.HIcon = syscall.Handle(hIcon)
+	hIcon, _, _ := procLoadImageW.Call(0, 32512, 1, 0, 0, 0x8040) // IDI_APPLICATION, IMAGE_ICON, LR_SHARED|LR_DEFAULTSIZE
+	nid.HIcon = syscall.Handle(h32(hIcon))
 	copyUTF16(&nid.SzTip, "☔ RainyFrog — 右键菜单")
 	procShell_NotifyIconW.Call(NIM_ADD, uintptr(unsafe.Pointer(nid)))
 }
@@ -635,7 +631,8 @@ var trayNID *NOTIFYICONDATAW
 
 func installHook() {
 	hookProcCallback = syscall.NewCallback(mouseHookProc)
-	hookRef, _, _ = procSetWindowsHookEx.Call(WH_MOUSE_LL, hookProcCallback, 0, 0)
+	hr, _, _ := procSetWindowsHookEx.Call(WH_MOUSE_LL, hookProcCallback, 0, 0)
+	hookRef = h32(hr)
 }
 
 var hookProcCallback uintptr
@@ -696,10 +693,14 @@ func showMenu() {
 	procDestroyMenu.Call(menu)
 }
 
-// createCompatibleDC wrapper（返回值转 Handle 用）
+// h32：GDI/USER 句柄在 Win64 上是 32 位值；某些 API 返回时被符号扩展成 64 位
+// （高 32 位变 0xffffffff），直接传回去会 INVALID_HANDLE 静默失败——统一截断。
+func h32(v uintptr) uintptr { return v & 0xFFFFFFFF }
+
+// createCompatibleDC wrapper（返回值截断到 32 位）
 func createCompatibleDCRet(dc uintptr) uintptr {
 	r, _, _ := procCreateCompatibleDC.Call(dc)
-	return r
+	return h32(r)
 }
 
 // ===== DIB 背景缓冲 =====
@@ -712,7 +713,8 @@ func rebuildBackbuffer() {
 		procDeleteDC.Call(uintptr(memDC))
 		memDC = 0
 	}
-	winDC, _, _ := procGetDC.Call(gHwnd)
+	winDCR, _, _ := procGetDC.Call(gHwnd)
+	winDC := h32(winDCR)
 	memDC = syscall.Handle(createCompatibleDCRet(winDC))
 	type BITMAPINFOHEADER struct {
 		BiSize, BiWidth, BiHeight, BiPlanes, BiBitCount, BiCompression, BiSizeImage, BiXPelsPerMeter, BiYPelsPerMeter, BiClrUsed, BiClrImportant uint32
@@ -730,6 +732,7 @@ func rebuildBackbuffer() {
 	bi.Header.BiCompression = 0
 	var bits uintptr
 	rbm, _, _ := procCreateDIBSection.Call(winDC, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	rbm = h32(rbm)
 	memBM = syscall.Handle(rbm)
 	procSelectObject.Call(uintptr(memDC), uintptr(memBM))
 	if bits == 0 || gW*gH <= 0 {
