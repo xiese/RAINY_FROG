@@ -9,6 +9,7 @@ import (
 	"bytes"
 	_ "embed"
 	"fmt"
+	imgpkg "image"
 	"image/png"
 	"math"
 	"math/rand"
@@ -21,6 +22,14 @@ import (
 )
 
 var procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
+var procSetProcessDPIAware = user32.NewProc("SetProcessDPIAware")
+var procGetLastError = kernel32.NewProc("GetLastError")
+
+var (
+	shotMode   bool
+	shotFrames int
+	ulwFails   int
+)
 
 // ===== 素材（构建期嵌入）=====
 //go:embed frog_idle.png
@@ -398,6 +407,9 @@ func drawGround(buf []uint32, w, h int) {
 func renderFrame() {
 	w, h := gW, gH
 	buf := gPix
+	if buf == nil || memBM == 0 {
+		return
+	}
 	for i := range buf { buf[i] = 0 }
 	drawGround(buf, w, h)
 	drawRain(buf, w, h)
@@ -407,8 +419,21 @@ func renderFrame() {
 	ptSrc := POINT{0, 0}
 	size := SIZE{int32(w), int32(h)}
 	bf := BLENDFUNCTION{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA}
-	procUpdateLayeredWindow.Call(gHwnd, 0, 0, uintptr(unsafe.Pointer(&size)),
+	r1, _, e := procUpdateLayeredWindow.Call(gHwnd, 0, 0, uintptr(unsafe.Pointer(&size)),
 		uintptr(memDC), uintptr(unsafe.Pointer(&ptSrc)), 0, uintptr(unsafe.Pointer(&bf)), ULW_ALPHA)
+	if r1 == 0 {
+		if ulwFails < 10 {
+			ulwFails++
+			if en, ok := e.(syscall.Errno); ok {
+				logf("ULW FAIL #%d err=%d size=%dx%d", ulwFails, en, w, h)
+			} else {
+				logf("ULW FAIL #%d size=%dx%d", ulwFails, w, h)
+			}
+		}
+	} else if ulwFails == 0 {
+		logf("ULW ok size=%dx%d", w, h)
+		ulwFails = -1000 // 只记录一次成功
+	}
 }
 
 func resize() {
@@ -441,6 +466,52 @@ func pump() {
 	handleClicks()
 	stepWorld(dt)
 	renderFrame()
+	if shotMode {
+		shotFrames++
+		if shotFrames >= 200 { // ~3s
+			dumpFrame(`C:\zcode-reg\frame_dump.png`)
+			procPostQuitMessage.Call(0)
+		}
+	}
+}
+
+// 把渲染缓冲直接存 PNG（调试用：看自己画了什么）
+func dumpFrame(path string) {
+	if gPix == nil {
+		logf("dump: gPix nil")
+		return
+	}
+	img := imgpkg.NewNRGBA(imgpkg.Rect(0, 0, gW, gH))
+	for i, px := range gPix {
+		a := px >> 24
+		var r, g, b uint8
+		if a > 0 {
+			r = uint8(min(255, int((px>>16&255)*255/uint32(a))))
+			g = uint8(min(255, int((px>>8&255)*255/uint32(a))))
+			b = uint8(min(255, int((px&255)*255/uint32(a))))
+		}
+		img.Pix[i*4+0] = r
+		img.Pix[i*4+1] = g
+		img.Pix[i*4+2] = b
+		img.Pix[i*4+3] = uint8(a)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		logf("dump create fail: %v", err)
+		return
+	}
+	if err := png.Encode(f, img); err != nil {
+		logf("dump encode fail: %v", err)
+	}
+	f.Close()
+	logf("frame dumped: %s %dx%d frog=(%.0f,%.0f) rain=%d", path, gW, gH, frog.x, frog.y, rainAlive)
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // ===== PNG 解码（无依赖小解码器，仅支持我们要的 PNG）=====
@@ -451,6 +522,12 @@ func decodeSprites() {
 
 func main() {
 	runtime.LockOSThread()
+	procSetProcessDPIAware.Call() // 关键：DPI 感知，避免 125% 缩放虚拟化
+	for _, a := range os.Args {
+		if a == "--shot" {
+			shotMode = true
+		}
+	}
 	rand.Seed(time.Now().UnixNano())
 
 	// 解码素材
