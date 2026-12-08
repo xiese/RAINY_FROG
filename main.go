@@ -25,6 +25,27 @@ var procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 var procSetProcessDPIAware = user32.NewProc("SetProcessDPIAware")
 var procGetLastError = kernel32.NewProc("GetLastError")
 
+// GDI+（绕开被云电脑安全软件钩掉的 gdi32!CreateDIBSection/SetDIBits 写通道）
+var (
+	gdiplus                      = syscall.NewLazyDLL("gdiplus.dll")
+	procGdiplusStartup           = gdiplus.NewProc("GdiplusStartup")
+	procGdiplusShutdown          = gdiplus.NewProc("GdiplusShutdown")
+	procGdipCreateBitmapFromScan0 = gdiplus.NewProc("GdipCreateBitmapFromScan0")
+	procGdipCreateHBITMAPFromBitmap = gdiplus.NewProc("GdipCreateHBITMAPFromBitmap")
+	procGdipDisposeImage         = gdiplus.NewProc("GdipDisposeImage")
+)
+
+const pixelFormat32bppPARGB = 0x26200A
+
+type gdiplusStartupInput struct {
+	GdiplusVersion           uint32
+	DebugEventCallback       uintptr
+	SuppressBackgroundThread uint32
+	SuppressExternalCodecs   uint32
+}
+
+var gdiplusToken uintptr
+
 var (
 	shotMode   bool
 	shotFrames int
@@ -407,7 +428,7 @@ func drawGround(buf []uint32, w, h int) {
 func renderFrame() {
 	w, h := gW, gH
 	buf := gPix
-	if buf == nil || memBM == 0 {
+	if buf == nil || memDC == 0 {
 		return
 	}
 	for i := range buf { buf[i] = 0 }
@@ -416,6 +437,32 @@ func renderFrame() {
 	sp, sw, sh := frogIdleARGB, frogIdleW, frogIdleH
 	if frog.spriteJump { sp, sw, sh = frogJumpARGB, frogJumpW, frogJumpH }
 	drawSprite(buf, w, h, sp, sw, sh, frog.x, frog.y-frogH, frogW, frogH, !frog.facingRight, frog.squash)
+
+	// gPix（PARGB）→ GDI+ 转 HBITMAP → 选进 memDC
+	var gdiBmp uintptr
+	st, _, _ := procGdipCreateBitmapFromScan0.Call(uintptr(w), uintptr(h), uintptr(w)*4,
+		pixelFormat32bppPARGB, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&gdiBmp)))
+	if st != 0 || gdiBmp == 0 {
+		if ulwFails < 10 {
+			ulwFails++
+			logf("GdipCreateBitmapFromScan0 fail st=%d size=%dx%d", st, w, h)
+		}
+		return
+	}
+	var hbm uintptr
+	st2, _, _ := procGdipCreateHBITMAPFromBitmap.Call(gdiBmp, uintptr(unsafe.Pointer(&hbm)), 0)
+	procGdipDisposeImage.Call(gdiBmp)
+	if st2 != 0 || hbm == 0 {
+		if ulwFails < 10 {
+			ulwFails++
+			logf("GdipCreateHBITMAPFromBitmap fail st=%d", st2)
+		}
+		return
+	}
+	hbm = h32(hbm)
+	oldR, _, _ := procSelectObject.Call(uintptr(memDC), hbm)
+	old := h32(oldR)
+
 	ptSrc := POINT{0, 0}
 	size := SIZE{int32(w), int32(h)}
 	bf := BLENDFUNCTION{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA}
@@ -432,7 +479,13 @@ func renderFrame() {
 		}
 	} else if ulwFails == 0 {
 		logf("ULW ok size=%dx%d", w, h)
-		ulwFails = -1000 // 只记录一次成功
+		ulwFails = -1000
+	}
+	// ULW 完成（DC 已拷贝）→ 删旧位图；hbm 留在 DC 里下一帧换
+	if old != 0 && old != hbm {
+		procDeleteObject.Call(old)
+	} else if old == 0 {
+		// 第一次：hbm 自己就是现役，别删
 	}
 }
 
@@ -534,6 +587,14 @@ func main() {
 			shotMode = true
 		}
 	}
+	// GDI+ 启动
+	var si gdiplusStartupInput
+	si.GdiplusVersion = 1
+	var out uintptr
+	st, _, _ := procGdiplusStartup.Call(uintptr(unsafe.Pointer(&gdiplusToken)), uintptr(unsafe.Pointer(&si)), uintptr(unsafe.Pointer(&out)))
+	if st != 0 {
+		logf("GdiplusStartup fail st=%d", st)
+	}
 	rand.Seed(time.Now().UnixNano())
 
 	// 解码素材
@@ -618,6 +679,7 @@ func initFrog() {
 var (
 	wndProcCallback uintptr
 	hInstance       syscall.Handle
+	memBM2Note      = "memBM 已废弃：GDI+ 路线不再用 DIB section"
 )
 
 func setupTray() {
@@ -709,50 +771,22 @@ func createCompatibleDCRet(dc uintptr) uintptr {
 	return h32(r)
 }
 
-// ===== DIB 背景缓冲 =====
+// ===== 背景缓冲（gPix 为纯 Go 切片；每帧经 GDI+ 转 HBITMAP 上屏）=====
 func rebuildBackbuffer() {
-	if memBM != 0 {
-		procDeleteObject.Call(uintptr(memBM))
-		memBM = 0
-	}
 	if memDC != 0 {
 		procDeleteDC.Call(uintptr(memDC))
 		memDC = 0
 	}
-	winDCR, _, _ := procGetDC.Call(gHwnd)
-	winDC := h32(winDCR)
-	memDC = syscall.Handle(createCompatibleDCRet(winDC))
-	type BITMAPINFOHEADER struct {
-		BiSize, BiWidth, BiHeight, BiPlanes, BiBitCount, BiCompression, BiSizeImage, BiXPelsPerMeter, BiYPelsPerMeter, BiClrUsed, BiClrImportant uint32
-	}
-	type BITMAPINFO struct {
-		Header BITMAPINFOHEADER
-		Colors [1]uint32
-	}
-	var bi BITMAPINFO
-	bi.Header.BiSize = 40
-	bi.Header.BiWidth = uint32(gW)
-	bi.Header.BiHeight = uint32(-int32(gH))
-	bi.Header.BiPlanes = 1
-	bi.Header.BiBitCount = 32
-	bi.Header.BiCompression = 0
-	var bits uintptr
-	// hdc 传 NULL：DIB_RGB_COLORS 时 DC 只影响调色板匹配，异会话/无桌面时
-	// GetDC 可能拿到不可用 DC 导致 CreateDIBSection 静默失败——直接不用它
-	rbm, _, _ := procCreateDIBSection.Call(0, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
-	rbm = h32(rbm)
-	memBM = syscall.Handle(rbm)
-	procSelectObject.Call(uintptr(memDC), uintptr(memBM))
-	if bits == 0 || gW*gH <= 0 {
-		rc, _, _ := procGetLastError.Call()
-		logf("DIB FAIL: bits=0 hwnd=%x winDC=%x memDC=%x bm=%x err=%d size=%dx%d",
-			gHwnd, winDC, uintptr(memDC), rbm, rc, gW, gH)
+	sdcR, _, _ := procGetDC.Call(0)
+	sdc := h32(sdcR)
+	memDC = syscall.Handle(createCompatibleDCRet(sdc))
+	procReleaseDC.Call(0, sdc)
+	if gW*gH <= 0 {
+		logf("backbuffer: bad size %dx%d", gW, gH)
 		gPix = nil
-		procReleaseDC.Call(gHwnd, winDC)
 		return
 	}
-	gPix = (*[maxPix]uint32)(unsafe.Pointer(bits))[:gW*gH : gW*gH]
-	procReleaseDC.Call(gHwnd, winDC)
+	gPix = make([]uint32, gW*gH)
 }
 
 // 错误日志：%TEMP%\RainyFrog.log（远程排障用）
