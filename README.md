@@ -43,10 +43,14 @@ GOOS=windows GOARCH=amd64 go build -ldflags "-H windowsgui -s -w" -o RainyFrog.e
 | 模块 | 做法 |
 |---|---|
 | 画布 | `WS_EX_LAYERED\|TRANSPARENT\|NOACTIVATE\|TOPMOST` 全屏窗口 + `UpdateLayeredWindow` 逐帧上屏 |
+| 上屏 | 帧缓冲是纯 Go 切片（PARGB），经 **GDI+**（`GdipCreateBitmapFromScan0` 包装自有内存 → `GdipCreateHBITMAPFromBitmap`）转 HBITMAP——不走 `CreateDIBSection`（部分云电脑/管控环境会钩掉它导致画面不上屏，实测遇到） |
 | 雨滴 | 对象池数组 + 换尾删除，每帧最多补 8 滴（避免一排出现）；三层视差参数直接抄 WINTER 的结构 |
 | 青蛙 | `go:embed` 嵌入两张 PNG（idle / jump），标准库解码转预乘 ARGB，软件缩放绘制 |
 | 交互 | `WH_MOUSE_LL` 低级鼠标钩子拿全局点击位置（穿透窗口自己收不到鼠标事件） |
-| 渲染 | 纯 Go 软件光栅：每帧清零 → 画地面积水 → 画雨丝（速度方向线段）→ 画青蛙 → 一次 `UpdateLayeredWindow` |
+| DPI | 启动即 `SetProcessDPIAware`，125% 缩放下也像素对齐 |
+| 句柄 | Win64 下 GDI/USER 句柄统一截断回 32 位（防符号扩展导致 INVALID_HANDLE 静默失败） |
+
+排障日志：`%TEMP%\RainyFrog.log`（渲染失败时自动写）。调试模式：`RainyFrog.exe --shot` 会跑 3 秒后把自渲染帧导出到 `C:\zcode-reg\frame_dump.png` 并退出。
 
 ## 🎨 换素材 / 调参数
 
