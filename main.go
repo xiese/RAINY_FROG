@@ -591,6 +591,15 @@ func createWindow(w, h int) {
 		uintptr(WS_POPUP),
 		0, 0, uintptr(w), uintptr(h),
 		0, 0, uintptr(hInstance), 0)
+	if gHwnd == 0 {
+		rc, _, _ := procGetLastError.Call()
+		logf("CreateWindow FAIL err=%d hInst=%x", rc, uintptr(hInstance))
+	}
+	rreg, _, _ := procRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc)))
+	if rreg == 0 {
+		rc, _, _ := procGetLastError.Call()
+		logf("RegisterClass result=%x err=%d", rreg, rc)
+	}
 	procShowWindow.Call(gHwnd, 4) // SW_SHOWNOACTIVATE（原版误传 7=最小化）
 	rebuildBackbuffer()
 	initFrog()
@@ -724,7 +733,9 @@ func rebuildBackbuffer() {
 	memBM = syscall.Handle(rbm)
 	procSelectObject.Call(uintptr(memDC), uintptr(memBM))
 	if bits == 0 || gW*gH <= 0 {
-		logf("CreateDIBSection failed: bits=0 size=%dx%d", gW, gH)
+		rc, _, _ := procGetLastError.Call()
+		logf("DIB FAIL: bits=0 hwnd=%x winDC=%x memDC=%x bm=%x err=%d size=%dx%d",
+			gHwnd, winDC, uintptr(memDC), rbm, rc, gW, gH)
 		gPix = nil
 		procReleaseDC.Call(gHwnd, winDC)
 		return
