@@ -441,6 +441,11 @@ func resize() {
 	procGetWindowRect.Call(gHwnd, uintptr(unsafe.Pointer(&rc)))
 	nw, nh := int(rc.Right-rc.Left), int(rc.Bottom-rc.Top)
 	if (nw == gW && nh == gH && gPix != nil) || nw <= 0 || nh <= 0 { return }
+	if nw == gW && nh == gH && gPix == nil {
+		// 尺寸没变但上次 DIB 失败：限流重试（每 30 帧一次），别每帧重建泄漏 GDI 对象
+		retryTick++
+		if retryTick%30 != 0 { return }
+	}
 	gW, gH = nw, nh
 	groundY = float64(gH) - 30
 	rebuildBackbuffer()
@@ -455,6 +460,7 @@ func resize() {
 
 var initDone bool
 var lastTick time.Time
+var retryTick int
 
 func pump() {
 	now := time.Now()
@@ -731,7 +737,9 @@ func rebuildBackbuffer() {
 	bi.Header.BiBitCount = 32
 	bi.Header.BiCompression = 0
 	var bits uintptr
-	rbm, _, _ := procCreateDIBSection.Call(winDC, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	// hdc 传 NULL：DIB_RGB_COLORS 时 DC 只影响调色板匹配，异会话/无桌面时
+	// GetDC 可能拿到不可用 DC 导致 CreateDIBSection 静默失败——直接不用它
+	rbm, _, _ := procCreateDIBSection.Call(0, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
 	rbm = h32(rbm)
 	memBM = syscall.Handle(rbm)
 	procSelectObject.Call(uintptr(memDC), uintptr(memBM))
