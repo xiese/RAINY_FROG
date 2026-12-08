@@ -12,12 +12,15 @@ import (
 	"image/png"
 	"math"
 	"math/rand"
+	"os"
 	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
+
+var procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 
 // ===== 素材（构建期嵌入）=====
 //go:embed frog_idle.png
@@ -489,6 +492,12 @@ func createWindow(w, h int) {
 	wndProcCallback = syscall.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return wndProc(hwnd, msg, wParam, lParam)
 	})
+	// 先定下画布尺寸，再建窗口与缓冲（修复：原版在 gW/gH=0 时建 DIB → CreateDIBSection
+	// 返回 NULL → 切片 nil 指针 panic 崩溃）
+	gW, gH = w, h
+	groundY = float64(gH) - 30
+	r, _, _ := procGetModuleHandleW.Call(0)
+	hInstance = syscall.Handle(r)
 	wc := WNDCLASSEXW{
 		CbSize:         uint32(unsafe.Sizeof(WNDCLASSEXW{})),
 		Style:          3, // CS_HREDRAW|CS_VREDRAW
@@ -505,8 +514,17 @@ func createWindow(w, h int) {
 		uintptr(WS_POPUP),
 		0, 0, uintptr(w), uintptr(h),
 		0, 0, uintptr(hInstance), 0)
-	procShowWindow.Call(gHwnd, 7) // SW_SHOWNOACTIVATE
+	procShowWindow.Call(gHwnd, 4) // SW_SHOWNOACTIVATE（原版误传 7=最小化）
 	rebuildBackbuffer()
+	initFrog()
+}
+
+func initFrog() {
+	if frog.x == 0 && frog.y == 0 && gW > 0 {
+		frog.x = float64(gW) * 0.4
+		frog.y = groundY
+		frog.nextHop = 3.0 + 5.0*rand.Float64()
+	}
 }
 
 var (
@@ -628,8 +646,24 @@ func rebuildBackbuffer() {
 	rbm, _, _ := procCreateDIBSection.Call(winDC, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
 	memBM = syscall.Handle(rbm)
 	procSelectObject.Call(uintptr(memDC), uintptr(memBM))
+	if bits == 0 || gW*gH <= 0 {
+		logf("CreateDIBSection failed: bits=0 size=%dx%d", gW, gH)
+		gPix = nil
+		procReleaseDC.Call(gHwnd, winDC)
+		return
+	}
 	gPix = (*[maxPix]uint32)(unsafe.Pointer(bits))[:gW*gH : gW*gH]
 	procReleaseDC.Call(gHwnd, winDC)
+}
+
+// 错误日志：%TEMP%\RainyFrog.log（远程排障用）
+func logf(format string, args ...interface{}) {
+	dir := os.TempDir()
+	if f, err := os.OpenFile(dir+string(os.PathSeparator)+"RainyFrog.log",
+		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+		fmt.Fprintf(f, time.Now().Format("15:04:05 ")+" "+format+"\n", args...)
+		f.Close()
+	}
 }
 
 const maxPix = 16 * 1024 * 1024
